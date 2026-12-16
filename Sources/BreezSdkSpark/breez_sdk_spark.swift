@@ -1326,6 +1326,8 @@ public protocol BreezSdkProtocol: AnyObject, Sendable {
      * - [`BuyBitcoinRequest::Moonpay`]: Fiat-to-Bitcoin, delivered to an
      * on-chain deposit address or as USDC on Solana (see [`MoonpayDelivery`]).
      * - [`BuyBitcoinRequest::CashApp`]: Lightning invoice + `cash.app` deep link (mainnet only).
+     * - [`BuyBitcoinRequest::MtPelerin`]: Fiat-to-Bitcoin, delivered over Lightning to the
+     * wallet's Lightning address (mainnet only).
      */
     func buyBitcoin(request: BuyBitcoinRequest) async throws  -> BuyBitcoinResponse
     
@@ -1336,7 +1338,7 @@ public protocol BreezSdkProtocol: AnyObject, Sendable {
      * a signing operation and a server round trip: run it when the user
      * finishes typing, not on every keystroke.
      */
-    func checkLightningAddressAvailable(req: CheckLightningAddressRequest) async throws  -> Bool
+    func checkLightningAddressAvailable(request: CheckLightningAddressRequest) async throws  -> Bool
     
     /**
      * Verifies a message signature against the provided public key. The message
@@ -1400,6 +1402,11 @@ public protocol BreezSdkProtocol: AnyObject, Sendable {
      *
      * It also unregisters all event listeners, so listeners that reference
      * the SDK no longer keep it alive after this call.
+     *
+     * When the app releases its last reference to the SDK without calling this,
+     * the SDK stops its background tasks on its own, unless something else still
+     * references it, such as an event listener that holds it. It doesn't wait for
+     * the tasks to stop, so call this before connecting again with the same storage.
      *
      * # Returns
      *
@@ -1712,16 +1719,11 @@ public protocol BreezSdkProtocol: AnyObject, Sendable {
     func refundDeposit(request: RefundDepositRequest) async throws  -> RefundDepositResponse
     
     /**
-     * Runs one full pass of the pending-conversion refunder and returns how
-     * many conversions were refunded, skipped (held back by a safety window),
-     * or failed.
+     * Runs one pass over conversions that had not settled when their call
+     * returned, recording each as delivered or refunded once the provider has
+     * settled it, and returns how many were refunded, skipped or failed.
      *
-     * The pass has two parts: refunding locally-marked failed conversions, and
-     * reconciling against Flashnet's clawback-eligible listing to catch
-     * conversions with no local marker (e.g. a storage write that never
-     * landed). The SDK's periodic background schedule runs only the local
-     * part; the reconcile runs at SDK init and on each call to this method, so
-     * this is the explicit entry point for driving a full pass on demand.
+     * The SDK runs this in the background. In server mode the host calls it.
      */
     func refundPendingConversions() async throws  -> RefundPendingConversionsResponse
     
@@ -2119,6 +2121,8 @@ open func buildUnsignedTransferPackage(request: BuildUnsignedTransferPackageRequ
      * - [`BuyBitcoinRequest::Moonpay`]: Fiat-to-Bitcoin, delivered to an
      * on-chain deposit address or as USDC on Solana (see [`MoonpayDelivery`]).
      * - [`BuyBitcoinRequest::CashApp`]: Lightning invoice + `cash.app` deep link (mainnet only).
+     * - [`BuyBitcoinRequest::MtPelerin`]: Fiat-to-Bitcoin, delivered over Lightning to the
+     * wallet's Lightning address (mainnet only).
      */
 open func buyBitcoin(request: BuyBitcoinRequest)async throws  -> BuyBitcoinResponse  {
     return
@@ -2144,13 +2148,13 @@ open func buyBitcoin(request: BuyBitcoinRequest)async throws  -> BuyBitcoinRespo
      * a signing operation and a server round trip: run it when the user
      * finishes typing, not on every keystroke.
      */
-open func checkLightningAddressAvailable(req: CheckLightningAddressRequest)async throws  -> Bool  {
+open func checkLightningAddressAvailable(request: CheckLightningAddressRequest)async throws  -> Bool  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_breez_sdk_spark_fn_method_breezsdk_check_lightning_address_available(
                     self.uniffiClonePointer(),
-                    FfiConverterTypeCheckLightningAddressRequest_lower(req)
+                    FfiConverterTypeCheckLightningAddressRequest_lower(request)
                 )
             },
             pollFunc: ffi_breez_sdk_spark_rust_future_poll_i8,
@@ -2343,6 +2347,11 @@ open func deleteLightningAddress()async throws   {
      *
      * It also unregisters all event listeners, so listeners that reference
      * the SDK no longer keep it alive after this call.
+     *
+     * When the app releases its last reference to the SDK without calling this,
+     * the SDK stops its background tasks on its own, unless something else still
+     * references it, such as an event listener that holds it. It doesn't wait for
+     * the tasks to stop, so call this before connecting again with the same storage.
      *
      * # Returns
      *
@@ -3250,16 +3259,11 @@ open func refundDeposit(request: RefundDepositRequest)async throws  -> RefundDep
 }
     
     /**
-     * Runs one full pass of the pending-conversion refunder and returns how
-     * many conversions were refunded, skipped (held back by a safety window),
-     * or failed.
+     * Runs one pass over conversions that had not settled when their call
+     * returned, recording each as delivered or refunded once the provider has
+     * settled it, and returns how many were refunded, skipped or failed.
      *
-     * The pass has two parts: refunding locally-marked failed conversions, and
-     * reconciling against Flashnet's clawback-eligible listing to catch
-     * conversions with no local marker (e.g. a storage write that never
-     * landed). The SDK's periodic background schedule runs only the local
-     * part; the reconcile runs at SDK init and on each call to this method, so
-     * this is the explicit entry point for driving a full pass on demand.
+     * The SDK runs this in the background. In server mode the host calls it.
      */
 open func refundPendingConversions()async throws  -> RefundPendingConversionsResponse  {
     return
@@ -5381,14 +5385,15 @@ public protocol ExternalSparkSigner: AnyObject, Sendable {
      * network round-trips rather than local computation. Local signers return
      * false; a hosted signer like Turnkey returns true. With a remote signer the
      * SDK skips redundant calls, e.g. re-deriving keys for leaves it has already
-     * verified, and does not support the watchtower fee ladder.
+     * verified, and does not support the watchtower fee ladder. The SDK reads it
+     * once, when it is built.
      */
     func isRemote()  -> Bool
     
     /**
      * Whether [`sign_frost`](Self::sign_frost) can sign jobs whose
      * `adaptor_v2` is set, with version 2 adaptor signing. The SDK only sets it
-     * for a signer that returns true.
+     * for a signer that returns true. The SDK reads it once, when it is built.
      */
     func supportsAdaptorV2()  -> Bool
     
@@ -5590,7 +5595,8 @@ open func getPublicKeyForLeaf(leafId: ExternalTreeNodeId)async throws  -> Public
      * network round-trips rather than local computation. Local signers return
      * false; a hosted signer like Turnkey returns true. With a remote signer the
      * SDK skips redundant calls, e.g. re-deriving keys for leaves it has already
-     * verified, and does not support the watchtower fee ladder.
+     * verified, and does not support the watchtower fee ladder. The SDK reads it
+     * once, when it is built.
      */
 open func isRemote() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
@@ -5602,7 +5608,7 @@ open func isRemote() -> Bool  {
     /**
      * Whether [`sign_frost`](Self::sign_frost) can sign jobs whose
      * `adaptor_v2` is set, with version 2 adaptor signing. The SDK only sets it
-     * for a signer that returns true.
+     * for a signer that returns true. The SDK reads it once, when it is built.
      */
 open func supportsAdaptorV2() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
@@ -7943,8 +7949,9 @@ public protocol PrfProvider: AnyObject, Sendable {
      * `request.allow_credentials` and
      * `request.prefer_immediately_available_credentials` shape this single
      * ceremony; providers that don't model them (file-backed, `YubiKey`)
-     * ignore them. Returns the seeds plus the credential ID observed in the
-     * same assertion, absent when the provider does not surface it.
+     * ignore them. Returns the seeds plus the credential ID and user handle
+     * observed in the same assertion, each absent when the provider does
+     * not surface it.
      */
     func deriveSeeds(request: DeriveSeedsRequest) async throws  -> DeriveSeedsOutput
     
@@ -8070,8 +8077,9 @@ open class PrfProviderImpl: PrfProvider, @unchecked Sendable {
      * `request.allow_credentials` and
      * `request.prefer_immediately_available_credentials` shape this single
      * ceremony; providers that don't model them (file-backed, `YubiKey`)
-     * ignore them. Returns the seeds plus the credential ID observed in the
-     * same assertion, absent when the provider does not surface it.
+     * ignore them. Returns the seeds plus the credential ID and user handle
+     * observed in the same assertion, each absent when the provider does
+     * not surface it.
      */
 open func deriveSeeds(request: DeriveSeedsRequest)async throws  -> DeriveSeedsOutput  {
     return
@@ -9000,8 +9008,8 @@ public protocol SdkBuilderProtocol: AnyObject, Sendable {
     func withLnurlClient(lnurlClient: RestClient) async 
     
     /**
-     * **Deprecated.** Use [`with_storage`](SdkBuilder::with_storage) with
-     * [`mysql_storage`](crate::mysql_storage).
+     * **Deprecated.** Use [`with_storage_backend`](SdkBuilder::with_storage_backend)
+     * with [`mysql_storage`](crate::mysql_storage).
      */
     func withMysqlBackend(config: MysqlStorageConfig) async throws 
     
@@ -9013,8 +9021,8 @@ public protocol SdkBuilderProtocol: AnyObject, Sendable {
     func withPaymentObserver(paymentObserver: PaymentObserver) async 
     
     /**
-     * **Deprecated.** Use [`with_storage`](SdkBuilder::with_storage) with
-     * [`postgres_storage`](crate::postgres_storage).
+     * **Deprecated.** Use [`with_storage_backend`](SdkBuilder::with_storage_backend)
+     * with [`postgres_storage`](crate::postgres_storage).
      */
     func withPostgresBackend(config: PostgresStorageConfig) async throws 
     
@@ -9321,8 +9329,8 @@ open func withLnurlClient(lnurlClient: RestClient)async   {
 }
     
     /**
-     * **Deprecated.** Use [`with_storage`](SdkBuilder::with_storage) with
-     * [`mysql_storage`](crate::mysql_storage).
+     * **Deprecated.** Use [`with_storage_backend`](SdkBuilder::with_storage_backend)
+     * with [`mysql_storage`](crate::mysql_storage).
      */
 open func withMysqlBackend(config: MysqlStorageConfig)async throws   {
     return
@@ -9365,8 +9373,8 @@ open func withPaymentObserver(paymentObserver: PaymentObserver)async   {
 }
     
     /**
-     * **Deprecated.** Use [`with_storage`](SdkBuilder::with_storage) with
-     * [`postgres_storage`](crate::postgres_storage).
+     * **Deprecated.** Use [`with_storage_backend`](SdkBuilder::with_storage_backend)
+     * with [`postgres_storage`](crate::postgres_storage).
      */
 open func withPostgresBackend(config: PostgresStorageConfig)async throws   {
     return
@@ -10015,6 +10023,10 @@ public protocol Storage: AnyObject, Sendable {
     /**
      * Lists payments with optional filters and pagination
      *
+     * Leaves out payments nested under another (with a parent payment id),
+     * unless a payment details filter asks for
+     * [`ConversionFilter::AmmUnsettled`]: then nested payments are listed too.
+     *
      * # Arguments
      *
      * * `list_payments_request` - The request to list payments
@@ -10351,6 +10363,10 @@ open func setCachedItem(key: String, value: String)async throws   {
     
     /**
      * Lists payments with optional filters and pagination
+     *
+     * Leaves out payments nested under another (with a parent payment id),
+     * unless a payment details filter asks for
+     * [`ConversionFilter::AmmUnsettled`]: then nested payments are listed too.
      *
      * # Arguments
      *
@@ -12793,7 +12809,7 @@ public protocol TokenIssuerProtocol: AnyObject, Sendable {
      *
      * # Arguments
      *
-     * * `request`: The request contiaining the amount of the supply to mint
+     * * `request`: The request containing the amount of the supply to mint
      *
      * # Returns
      *
@@ -13018,7 +13034,7 @@ open func getIssuerTokenMetadata()async throws  -> TokenMetadata  {
      *
      * # Arguments
      *
-     * * `request`: The request contiaining the amount of the supply to mint
+     * * `request`: The request containing the amount of the supply to mint
      *
      * # Returns
      *
@@ -15140,6 +15156,12 @@ public struct BridgeRoutePair {
      * its `decimals`.
      */
     public var amountSide: BridgeAmountSide
+    /**
+     * The amount the recipient's URI requests, in `destination` base units,
+     * rounded up to its `decimals`. Set on a route paying the stablecoin the
+     * URI names. Leave [`CreateBridgeRequest::amount`] unset to pay it.
+     */
+    public var requestedAmount: U128?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -15158,12 +15180,18 @@ public struct BridgeRoutePair {
         /**
          * The side whose base units [`CreateBridgeRequest::amount`] is in, per
          * its `decimals`.
-         */amountSide: BridgeAmountSide) {
+         */amountSide: BridgeAmountSide, 
+        /**
+         * The amount the recipient's URI requests, in `destination` base units,
+         * rounded up to its `decimals`. Set on a route paying the stablecoin the
+         * URI names. Leave [`CreateBridgeRequest::amount`] unset to pay it.
+         */requestedAmount: U128? = nil) {
         self.provider = provider
         self.source = source
         self.destination = destination
         self.limits = limits
         self.amountSide = amountSide
+        self.requestedAmount = requestedAmount
     }
 }
 
@@ -15189,6 +15217,9 @@ extension BridgeRoutePair: Equatable, Hashable {
         if lhs.amountSide != rhs.amountSide {
             return false
         }
+        if lhs.requestedAmount != rhs.requestedAmount {
+            return false
+        }
         return true
     }
 
@@ -15198,6 +15229,7 @@ extension BridgeRoutePair: Equatable, Hashable {
         hasher.combine(destination)
         hasher.combine(limits)
         hasher.combine(amountSide)
+        hasher.combine(requestedAmount)
     }
 }
 
@@ -15214,7 +15246,8 @@ public struct FfiConverterTypeBridgeRoutePair: FfiConverterRustBuffer {
                 source: FfiConverterTypeBridgeRoutePairSide.read(from: &buf), 
                 destination: FfiConverterTypeBridgeRoutePairSide.read(from: &buf), 
                 limits: FfiConverterOptionTypeCrossChainRouteLimits.read(from: &buf), 
-                amountSide: FfiConverterTypeBridgeAmountSide.read(from: &buf)
+                amountSide: FfiConverterTypeBridgeAmountSide.read(from: &buf), 
+                requestedAmount: FfiConverterOptionTypeu128.read(from: &buf)
         )
     }
 
@@ -15224,6 +15257,7 @@ public struct FfiConverterTypeBridgeRoutePair: FfiConverterRustBuffer {
         FfiConverterTypeBridgeRoutePairSide.write(value.destination, into: &buf)
         FfiConverterOptionTypeCrossChainRouteLimits.write(value.limits, into: &buf)
         FfiConverterTypeBridgeAmountSide.write(value.amountSide, into: &buf)
+        FfiConverterOptionTypeu128.write(value.requestedAmount, into: &buf)
     }
 }
 
@@ -17917,8 +17951,9 @@ public func FfiConverterTypeConnectWithPasskeyRequest_lower(_ value: ConnectWith
  *
  * `credential` carries whichever credential signed in or was
  * registered, when the provider surfaces it. The register path also
- * populates the attestation fields (`aaguid`, `backup_eligible`); the
- * sign-in path sets only `credential_id`.
+ * populates the attestation fields (`aaguid`, `backup_eligible`). The
+ * sign-in path sets only `credential_id` and, when the provider
+ * surfaces it, `user_id`.
  *
  * `labels` is the user's discovered label set when `request.label` was
  * `None` (the returning-user multi-wallet case): `wallet` is the default
@@ -18754,9 +18789,9 @@ public struct ConversionOptions {
     public var maxSlippageBps: UInt32?
     /**
      * The optional timeout in seconds to wait for the conversion to complete
-     * when fulfilling the payment. This timeout only concerns waiting for the received
-     * payment of the conversion. If the timeout is reached before the conversion
-     * is complete, the payment will fail. Defaults to 30 seconds if not set.
+     * when fulfilling the payment. If the timeout is reached before the conversion
+     * is complete, the payment fails and the conversion settles in the background.
+     * Defaults to 60 seconds if not set.
      */
     public var completionTimeoutSecs: UInt32?
 
@@ -18774,9 +18809,9 @@ public struct ConversionOptions {
          */maxSlippageBps: UInt32? = nil, 
         /**
          * The optional timeout in seconds to wait for the conversion to complete
-         * when fulfilling the payment. This timeout only concerns waiting for the received
-         * payment of the conversion. If the timeout is reached before the conversion
-         * is complete, the payment will fail. Defaults to 30 seconds if not set.
+         * when fulfilling the payment. If the timeout is reached before the conversion
+         * is complete, the payment fails and the conversion settles in the background.
+         * Defaults to 60 seconds if not set.
          */completionTimeoutSecs: UInt32? = nil) {
         self.conversionType = conversionType
         self.maxSlippageBps = maxSlippageBps
@@ -19073,9 +19108,10 @@ public struct CreateBridgeRequest {
      * `decimals`: the recipient's stablecoin when they are paid in one,
      * otherwise what the payer pays (sats over Lightning, or their
      * stablecoin). A stablecoin amount at parity is the USD value:
-     * `1_000_000` is 1 USDC at 6 decimals.
+     * `1_000_000` is 1 USDC at 6 decimals. Unset pays the amount the
+     * recipient's URI requests, which the route's `requested_amount` shows.
      */
-    public var amount: U128
+    public var amount: U128?
     /**
      * The payer's address on the source chain, where the deposit is refunded
      * if the recipient can't be paid. Required to pay a Lightning address or
@@ -19113,8 +19149,9 @@ public struct CreateBridgeRequest {
          * `decimals`: the recipient's stablecoin when they are paid in one,
          * otherwise what the payer pays (sats over Lightning, or their
          * stablecoin). A stablecoin amount at parity is the USD value:
-         * `1_000_000` is 1 USDC at 6 decimals.
-         */amount: U128, 
+         * `1_000_000` is 1 USDC at 6 decimals. Unset pays the amount the
+         * recipient's URI requests, which the route's `requested_amount` shows.
+         */amount: U128? = nil, 
         /**
          * The payer's address on the source chain, where the deposit is refunded
          * if the recipient can't be paid. Required to pay a Lightning address or
@@ -19191,7 +19228,7 @@ public struct FfiConverterTypeCreateBridgeRequest: FfiConverterRustBuffer {
             try CreateBridgeRequest(
                 recipient: FfiConverterString.read(from: &buf), 
                 route: FfiConverterTypeBridgeRoutePair.read(from: &buf), 
-                amount: FfiConverterTypeu128.read(from: &buf), 
+                amount: FfiConverterOptionTypeu128.read(from: &buf), 
                 refundAddress: FfiConverterOptionString.read(from: &buf), 
                 feePolicy: FfiConverterOptionTypeFeePolicy.read(from: &buf), 
                 maxSlippageBps: FfiConverterOptionUInt32.read(from: &buf)
@@ -19201,7 +19238,7 @@ public struct FfiConverterTypeCreateBridgeRequest: FfiConverterRustBuffer {
     public static func write(_ value: CreateBridgeRequest, into buf: inout [UInt8]) {
         FfiConverterString.write(value.recipient, into: &buf)
         FfiConverterTypeBridgeRoutePair.write(value.route, into: &buf)
-        FfiConverterTypeu128.write(value.amount, into: &buf)
+        FfiConverterOptionTypeu128.write(value.amount, into: &buf)
         FfiConverterOptionString.write(value.refundAddress, into: &buf)
         FfiConverterOptionTypeFeePolicy.write(value.feePolicy, into: &buf)
         FfiConverterOptionUInt32.write(value.maxSlippageBps, into: &buf)
@@ -19887,11 +19924,19 @@ public struct CrossChainAddressDetails {
     public var addressFamily: CrossChainAddressFamily
     public var contractAddress: String?
     public var chainId: UInt64?
-    public var amount: U128?
+    /**
+     * The amount the URI requests. To pay it, leave the amount unset when
+     * preparing the payment or creating the bridge.
+     */
+    public var amount: CrossChainAmount?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(address: String, addressFamily: CrossChainAddressFamily, contractAddress: String?, chainId: UInt64?, amount: U128?) {
+    public init(address: String, addressFamily: CrossChainAddressFamily, contractAddress: String?, chainId: UInt64?, 
+        /**
+         * The amount the URI requests. To pay it, leave the amount unset when
+         * preparing the payment or creating the bridge.
+         */amount: CrossChainAmount?) {
         self.address = address
         self.addressFamily = addressFamily
         self.contractAddress = contractAddress
@@ -19947,7 +19992,7 @@ public struct FfiConverterTypeCrossChainAddressDetails: FfiConverterRustBuffer {
                 addressFamily: FfiConverterTypeCrossChainAddressFamily.read(from: &buf), 
                 contractAddress: FfiConverterOptionString.read(from: &buf), 
                 chainId: FfiConverterOptionUInt64.read(from: &buf), 
-                amount: FfiConverterOptionTypeu128.read(from: &buf)
+                amount: FfiConverterOptionTypeCrossChainAmount.read(from: &buf)
         )
     }
 
@@ -19956,7 +20001,7 @@ public struct FfiConverterTypeCrossChainAddressDetails: FfiConverterRustBuffer {
         FfiConverterTypeCrossChainAddressFamily.write(value.addressFamily, into: &buf)
         FfiConverterOptionString.write(value.contractAddress, into: &buf)
         FfiConverterOptionUInt64.write(value.chainId, into: &buf)
-        FfiConverterOptionTypeu128.write(value.amount, into: &buf)
+        FfiConverterOptionTypeCrossChainAmount.write(value.amount, into: &buf)
     }
 }
 
@@ -20322,7 +20367,8 @@ public func FfiConverterTypeCrossChainReceiveInfo_lower(_ value: CrossChainRecei
  * `min_amount` / `max_amount` bound the asset that is paid in, so which asset
  * they are denominated in follows the direction: the Spark-side asset on a
  * send, the external asset on a receive. The USD band bounds the order's
- * value and reads the same in both directions.
+ * value. On a send of BTC to a USD stablecoin, it bounds the amount
+ * delivered, so the smallest payment also covers the route's fees.
  */
 public struct CrossChainRouteLimits {
     /**
@@ -20478,6 +20524,13 @@ public struct CrossChainRoutePair {
      * `accepted_assets` (the asset moved vs the rail moved on).
      */
     public var deliveryMethods: [DeliveryMethod]
+    /**
+     * The amount the recipient's URI requests, in this route's base units
+     * (`decimals`), rounded up to them. Set on a `Send` listing for the
+     * token the URI names, so a route with it holds only for that recipient.
+     * Leave the prepare request's `amount` unset to deliver it.
+     */
+    public var requestedAmount: U128?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -20511,7 +20564,13 @@ public struct CrossChainRoutePair {
         /**
          * Rails this route can be delivered over, orthogonal to
          * `accepted_assets` (the asset moved vs the rail moved on).
-         */deliveryMethods: [DeliveryMethod]) {
+         */deliveryMethods: [DeliveryMethod], 
+        /**
+         * The amount the recipient's URI requests, in this route's base units
+         * (`decimals`), rounded up to them. Set on a `Send` listing for the
+         * token the URI names, so a route with it holds only for that recipient.
+         * Leave the prepare request's `amount` unset to deliver it.
+         */requestedAmount: U128? = nil) {
         self.provider = provider
         self.chain = chain
         self.chainId = chainId
@@ -20521,6 +20580,7 @@ public struct CrossChainRoutePair {
         self.exactOutEligible = exactOutEligible
         self.acceptedAssets = acceptedAssets
         self.deliveryMethods = deliveryMethods
+        self.requestedAmount = requestedAmount
     }
 }
 
@@ -20558,6 +20618,9 @@ extension CrossChainRoutePair: Equatable, Hashable {
         if lhs.deliveryMethods != rhs.deliveryMethods {
             return false
         }
+        if lhs.requestedAmount != rhs.requestedAmount {
+            return false
+        }
         return true
     }
 
@@ -20571,6 +20634,7 @@ extension CrossChainRoutePair: Equatable, Hashable {
         hasher.combine(exactOutEligible)
         hasher.combine(acceptedAssets)
         hasher.combine(deliveryMethods)
+        hasher.combine(requestedAmount)
     }
 }
 
@@ -20591,7 +20655,8 @@ public struct FfiConverterTypeCrossChainRoutePair: FfiConverterRustBuffer {
                 decimals: FfiConverterUInt8.read(from: &buf), 
                 exactOutEligible: FfiConverterBool.read(from: &buf), 
                 acceptedAssets: FfiConverterSequenceTypeCrossChainAcceptedAsset.read(from: &buf), 
-                deliveryMethods: FfiConverterSequenceTypeDeliveryMethod.read(from: &buf)
+                deliveryMethods: FfiConverterSequenceTypeDeliveryMethod.read(from: &buf), 
+                requestedAmount: FfiConverterOptionTypeu128.read(from: &buf)
         )
     }
 
@@ -20605,6 +20670,7 @@ public struct FfiConverterTypeCrossChainRoutePair: FfiConverterRustBuffer {
         FfiConverterBool.write(value.exactOutEligible, into: &buf)
         FfiConverterSequenceTypeCrossChainAcceptedAsset.write(value.acceptedAssets, into: &buf)
         FfiConverterSequenceTypeDeliveryMethod.write(value.deliveryMethods, into: &buf)
+        FfiConverterOptionTypeu128.write(value.requestedAmount, into: &buf)
     }
 }
 
@@ -20950,15 +21016,25 @@ public struct DeriveSeedsOutput {
      * Absent when the provider does not surface it.
      */
     public var credentialId: Data?
+    /**
+     * `WebAuthn` user handle of the asserted credential. Absent when
+     * the provider does not surface it.
+     */
+    public var userId: Data?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(seeds: [Data], 
         /**
          * Absent when the provider does not surface it.
-         */credentialId: Data?) {
+         */credentialId: Data?, 
+        /**
+         * `WebAuthn` user handle of the asserted credential. Absent when
+         * the provider does not surface it.
+         */userId: Data? = nil) {
         self.seeds = seeds
         self.credentialId = credentialId
+        self.userId = userId
     }
 }
 
@@ -20975,12 +21051,16 @@ extension DeriveSeedsOutput: Equatable, Hashable {
         if lhs.credentialId != rhs.credentialId {
             return false
         }
+        if lhs.userId != rhs.userId {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(seeds)
         hasher.combine(credentialId)
+        hasher.combine(userId)
     }
 }
 
@@ -20994,13 +21074,15 @@ public struct FfiConverterTypeDeriveSeedsOutput: FfiConverterRustBuffer {
         return
             try DeriveSeedsOutput(
                 seeds: FfiConverterSequenceData.read(from: &buf), 
-                credentialId: FfiConverterOptionData.read(from: &buf)
+                credentialId: FfiConverterOptionData.read(from: &buf), 
+                userId: FfiConverterOptionData.read(from: &buf)
         )
     }
 
     public static func write(_ value: DeriveSeedsOutput, into buf: inout [UInt8]) {
         FfiConverterSequenceData.write(value.seeds, into: &buf)
         FfiConverterOptionData.write(value.credentialId, into: &buf)
+        FfiConverterOptionData.write(value.userId, into: &buf)
     }
 }
 
@@ -25605,10 +25687,18 @@ public struct GetBridgeStatusResponse {
      */
     public var depositTxHash: String?
     /**
-     * The transaction that paid the recipient, or the Spark transfer when the
-     * recipient is on Spark. Set once completed.
+     * The transaction that paid the recipient, or the provider's Spark
+     * transfer when the recipient is on Spark. Over Lightning it is the Spark
+     * transfer that paid the invoice, and `delivery_payment_hash` holds its
+     * payment hash. Set once completed.
      */
     public var deliveryTxHash: String?
+    /**
+     * The payment hash of the invoice that paid the recipient over
+     * Lightning, as the recipient's node records it. Set once completed, if
+     * the provider reports it.
+     */
+    public var deliveryPaymentHash: String?
     /**
      * The transaction that refunded the payer.
      */
@@ -25639,9 +25729,16 @@ public struct GetBridgeStatusResponse {
          * The payer's transaction on the source chain.
          */depositTxHash: String?, 
         /**
-         * The transaction that paid the recipient, or the Spark transfer when the
-         * recipient is on Spark. Set once completed.
+         * The transaction that paid the recipient, or the provider's Spark
+         * transfer when the recipient is on Spark. Over Lightning it is the Spark
+         * transfer that paid the invoice, and `delivery_payment_hash` holds its
+         * payment hash. Set once completed.
          */deliveryTxHash: String?, 
+        /**
+         * The payment hash of the invoice that paid the recipient over
+         * Lightning, as the recipient's node records it. Set once completed, if
+         * the provider reports it.
+         */deliveryPaymentHash: String?, 
         /**
          * The transaction that refunded the payer.
          */refundTxHash: String?, 
@@ -25655,6 +25752,7 @@ public struct GetBridgeStatusResponse {
         self.amountOut = amountOut
         self.depositTxHash = depositTxHash
         self.deliveryTxHash = deliveryTxHash
+        self.deliveryPaymentHash = deliveryPaymentHash
         self.refundTxHash = refundTxHash
         self.errorCode = errorCode
     }
@@ -25688,6 +25786,9 @@ extension GetBridgeStatusResponse: Equatable, Hashable {
         if lhs.deliveryTxHash != rhs.deliveryTxHash {
             return false
         }
+        if lhs.deliveryPaymentHash != rhs.deliveryPaymentHash {
+            return false
+        }
         if lhs.refundTxHash != rhs.refundTxHash {
             return false
         }
@@ -25705,6 +25806,7 @@ extension GetBridgeStatusResponse: Equatable, Hashable {
         hasher.combine(amountOut)
         hasher.combine(depositTxHash)
         hasher.combine(deliveryTxHash)
+        hasher.combine(deliveryPaymentHash)
         hasher.combine(refundTxHash)
         hasher.combine(errorCode)
     }
@@ -25726,6 +25828,7 @@ public struct FfiConverterTypeGetBridgeStatusResponse: FfiConverterRustBuffer {
                 amountOut: FfiConverterOptionTypeu128.read(from: &buf), 
                 depositTxHash: FfiConverterOptionString.read(from: &buf), 
                 deliveryTxHash: FfiConverterOptionString.read(from: &buf), 
+                deliveryPaymentHash: FfiConverterOptionString.read(from: &buf), 
                 refundTxHash: FfiConverterOptionString.read(from: &buf), 
                 errorCode: FfiConverterOptionString.read(from: &buf)
         )
@@ -25739,6 +25842,7 @@ public struct FfiConverterTypeGetBridgeStatusResponse: FfiConverterRustBuffer {
         FfiConverterOptionTypeu128.write(value.amountOut, into: &buf)
         FfiConverterOptionString.write(value.depositTxHash, into: &buf)
         FfiConverterOptionString.write(value.deliveryTxHash, into: &buf)
+        FfiConverterOptionString.write(value.deliveryPaymentHash, into: &buf)
         FfiConverterOptionString.write(value.refundTxHash, into: &buf)
         FfiConverterOptionString.write(value.errorCode, into: &buf)
     }
@@ -29612,8 +29716,8 @@ public func FfiConverterTypeLogEntry_lower(_ value: LogEntry) -> RustBuffer {
 
 
 /**
- * The most a deposit claim may cost: an on-chain part plus an optional share
- * of the deposit amount.
+ * The most a deposit claim may cost: an on-chain part plus an optional fixed
+ * amount and an optional share of the deposit amount.
  */
 public struct MaxFee {
     public var onchain: MaxOnchainFee
@@ -29624,6 +29728,12 @@ public struct MaxFee {
      * adds nothing.
      */
     public var proportionalPpm: UInt32?
+    /**
+     * A fixed number of sats added on top of the on-chain part, to allow for a
+     * flat provider fee. It applies to every claim, early ones included. Unset
+     * adds nothing.
+     */
+    public var fixedSats: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -29633,9 +29743,15 @@ public struct MaxFee {
          * per million (100 ppm is 0.01%), to allow for a provider fee that grows
          * with the deposit. It applies to every claim, early ones included. Unset
          * adds nothing.
-         */proportionalPpm: UInt32? = nil) {
+         */proportionalPpm: UInt32? = nil, 
+        /**
+         * A fixed number of sats added on top of the on-chain part, to allow for a
+         * flat provider fee. It applies to every claim, early ones included. Unset
+         * adds nothing.
+         */fixedSats: UInt64? = nil) {
         self.onchain = onchain
         self.proportionalPpm = proportionalPpm
+        self.fixedSats = fixedSats
     }
 }
 
@@ -29652,12 +29768,16 @@ extension MaxFee: Equatable, Hashable {
         if lhs.proportionalPpm != rhs.proportionalPpm {
             return false
         }
+        if lhs.fixedSats != rhs.fixedSats {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(onchain)
         hasher.combine(proportionalPpm)
+        hasher.combine(fixedSats)
     }
 }
 
@@ -29671,13 +29791,15 @@ public struct FfiConverterTypeMaxFee: FfiConverterRustBuffer {
         return
             try MaxFee(
                 onchain: FfiConverterTypeMaxOnchainFee.read(from: &buf), 
-                proportionalPpm: FfiConverterOptionUInt32.read(from: &buf)
+                proportionalPpm: FfiConverterOptionUInt32.read(from: &buf), 
+                fixedSats: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
     public static func write(_ value: MaxFee, into buf: inout [UInt8]) {
         FfiConverterTypeMaxOnchainFee.write(value.onchain, into: &buf)
         FfiConverterOptionUInt32.write(value.proportionalPpm, into: &buf)
+        FfiConverterOptionUInt64.write(value.fixedSats, into: &buf)
     }
 }
 
@@ -30458,8 +30580,9 @@ public func FfiConverterTypePasskeyConfig_lower(_ value: PasskeyConfig) -> RustB
 
 /**
  * A passkey credential from a register or sign-in ceremony.
- * `credential_id` is always set; the attestation fields are
- * populated on registration and absent on sign-in (an assertion
+ * `credential_id` is always set. `user_id` is set on registration, and
+ * on sign-in when the provider surfaces it. The attestation fields
+ * are populated on registration and absent on sign-in (an assertion
  * carries no attestation). Persist `credential_id` to drive
  * `exclude_credentials` / `allow_credentials` on later calls.
  */
@@ -30469,8 +30592,8 @@ public struct PasskeyCredential {
      */
     public var credentialId: Data
     /**
-     * `WebAuthn` user handle, provider-minted at registration.
-     * Absent on sign-in.
+     * `WebAuthn` user handle, provider-minted at registration. Absent
+     * on sign-in when the provider does not surface it.
      */
     public var userId: Data?
     /**
@@ -30491,8 +30614,8 @@ public struct PasskeyCredential {
          * The credential used on sign-in or created on registration.
          */credentialId: Data, 
         /**
-         * `WebAuthn` user handle, provider-minted at registration.
-         * Absent on sign-in.
+         * `WebAuthn` user handle, provider-minted at registration. Absent
+         * on sign-in when the provider does not surface it.
          */userId: Data?, 
         /**
          * Authenticator AAGUID. A display hint only: the attestation is
@@ -32940,7 +33063,8 @@ public struct PrepareSendPaymentRequest {
     public var paymentRequest: PaymentRequest
     /**
      * The amount to send.
-     * Optional for payment requests with embedded amounts (e.g., Spark/Bolt11 invoices with amounts).
+     * Optional for payment requests with embedded amounts (e.g., Spark/Bolt11 invoices with amounts),
+     * and for cross-chain routes with a `requested_amount`, which the payment then delivers.
      * Required for Spark addresses, Bitcoin addresses, and amountless invoices.
      * Denominated in satoshis for Bitcoin payments, or token base units for token payments.
      */
@@ -32970,7 +33094,8 @@ public struct PrepareSendPaymentRequest {
     public init(paymentRequest: PaymentRequest, 
         /**
          * The amount to send.
-         * Optional for payment requests with embedded amounts (e.g., Spark/Bolt11 invoices with amounts).
+         * Optional for payment requests with embedded amounts (e.g., Spark/Bolt11 invoices with amounts),
+         * and for cross-chain routes with a `requested_amount`, which the payment then delivers.
          * Required for Spark addresses, Bitcoin addresses, and amountless invoices.
          * Denominated in satoshis for Bitcoin payments, or token base units for token payments.
          */amount: U128? = nil, 
@@ -33081,11 +33206,15 @@ public struct PrepareSendPaymentResponse {
      * (including token-to-Bitcoin conversions), or token base units for token payments.
      * When a conversion is present, the input amount is in
      * `conversion_estimate.amount_in`.
+     * A USDC/USDT send requested in sats that the sats balance can't cover
+     * is paid in the Stable Balance token when the route accepts it: the
+     * amount is then in that token's base units, as `token_identifier` shows.
      */
     public var amount: U128
     /**
      * Optional token identifier for token payments.
      * Absence indicates that the payment is a Bitcoin payment.
+     * Can name the Stable Balance token for a USDC/USDT send requested in sats.
      */
     public var tokenIdentifier: String?
     /**
@@ -33106,10 +33235,14 @@ public struct PrepareSendPaymentResponse {
          * (including token-to-Bitcoin conversions), or token base units for token payments.
          * When a conversion is present, the input amount is in
          * `conversion_estimate.amount_in`.
+         * A USDC/USDT send requested in sats that the sats balance can't cover
+         * is paid in the Stable Balance token when the route accepts it: the
+         * amount is then in that token's base units, as `token_identifier` shows.
          */amount: U128, 
         /**
          * Optional token identifier for token payments.
          * Absence indicates that the payment is a Bitcoin payment.
+         * Can name the Stable Balance token for a USDC/USDT send requested in sats.
          */tokenIdentifier: String?, 
         /**
          * When set, the payment will include a conversion step before sending the payment
@@ -35295,17 +35428,17 @@ public func FfiConverterTypeRefundDepositResponse_lower(_ value: RefundDepositRe
  */
 public struct RefundPendingConversionsResponse {
     /**
-     * Conversions successfully refunded this pass.
+     * Conversions recorded as refunded this pass.
      */
     public var refunded: UInt32
     /**
-     * Conversions not clawed back this pass: held back by a safety window, or
-     * found to have executed after all. Only the former are retried.
+     * Conversions not refunded this pass: found delivered, or still in
+     * progress. Those still in progress are retried.
      */
     public var skipped: UInt32
     /**
-     * Conversions whose clawback did not complete this pass (rejected or
-     * errored; funds not returned). The next pass will retry them.
+     * Conversions that failed without their funds coming back, or whose pass
+     * errored. The next pass retries them.
      */
     public var failed: UInt32
 
@@ -35313,15 +35446,15 @@ public struct RefundPendingConversionsResponse {
     // declare one manually.
     public init(
         /**
-         * Conversions successfully refunded this pass.
+         * Conversions recorded as refunded this pass.
          */refunded: UInt32, 
         /**
-         * Conversions not clawed back this pass: held back by a safety window, or
-         * found to have executed after all. Only the former are retried.
+         * Conversions not refunded this pass: found delivered, or still in
+         * progress. Those still in progress are retried.
          */skipped: UInt32, 
         /**
-         * Conversions whose clawback did not complete this pass (rejected or
-         * errored; funds not returned). The next pass will retry them.
+         * Conversions that failed without their funds coming back, or whose pass
+         * errored. The next pass retries them.
          */failed: UInt32) {
         self.refunded = refunded
         self.skipped = skipped
@@ -37223,8 +37356,8 @@ public struct SignInResponse {
      * The credential the user signed in with, when the underlying
      * [`PrfProvider`] surfaces it. `None` for providers that don't
      * expose this signal (CLI / file-backed / hardware). Only
-     * `credential_id` is set: a sign-in assertion carries no
-     * attestation.
+     * `credential_id` and, when the provider surfaces it, `user_id`
+     * are set: a sign-in assertion carries no attestation.
      */
     public var credential: PasskeyCredential?
 
@@ -37239,8 +37372,8 @@ public struct SignInResponse {
          * The credential the user signed in with, when the underlying
          * [`PrfProvider`] surfaces it. `None` for providers that don't
          * expose this signal (CLI / file-backed / hardware). Only
-         * `credential_id` is set: a sign-in assertion carries no
-         * attestation.
+         * `credential_id` and, when the provider surfaces it, `user_id`
+         * are set: a sign-in assertion carries no attestation.
          */credential: PasskeyCredential?) {
         self.wallet = wallet
         self.labels = labels
@@ -38738,7 +38871,8 @@ public struct StableBalanceConfig {
     /**
      * Maximum slippage in basis points (1/100 of a percent).
      *
-     * Defaults to 10 bps (0.1%) if not set.
+     * Defaults to 10 bps (0.1%) if not set. On mainnet it must be at least
+     * 10 bps.
      */
     public var maxSlippageBps: UInt32?
 
@@ -38764,7 +38898,8 @@ public struct StableBalanceConfig {
         /**
          * Maximum slippage in basis points (1/100 of a percent).
          *
-         * Defaults to 10 bps (0.1%) if not set.
+         * Defaults to 10 bps (0.1%) if not set. On mainnet it must be at least
+         * 10 bps.
          */maxSlippageBps: UInt32? = nil) {
         self.tokens = tokens
         self.defaultActiveLabel = defaultActiveLabel
@@ -38945,6 +39080,11 @@ public struct StorageListPaymentsRequest {
     public var statusFilter: [PaymentStatus]?
     public var assetFilter: AssetFilter?
     public var paymentDetailsFilter: [StoragePaymentDetailsFilter]?
+    /**
+     * Only payments whose own conversion status, the one stored with their
+     * metadata, is one of these. Unset, the status is not filtered on.
+     */
+    public var conversionStatusFilter: [ConversionStatus]?
     public var fromTimestamp: UInt64?
     public var toTimestamp: UInt64?
     public var offset: UInt32?
@@ -38953,11 +39093,16 @@ public struct StorageListPaymentsRequest {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(typeFilter: [PaymentType]? = nil, statusFilter: [PaymentStatus]? = nil, assetFilter: AssetFilter? = nil, paymentDetailsFilter: [StoragePaymentDetailsFilter]? = nil, fromTimestamp: UInt64? = nil, toTimestamp: UInt64? = nil, offset: UInt32? = nil, limit: UInt32? = nil, sortAscending: Bool? = nil) {
+    public init(typeFilter: [PaymentType]? = nil, statusFilter: [PaymentStatus]? = nil, assetFilter: AssetFilter? = nil, paymentDetailsFilter: [StoragePaymentDetailsFilter]? = nil, 
+        /**
+         * Only payments whose own conversion status, the one stored with their
+         * metadata, is one of these. Unset, the status is not filtered on.
+         */conversionStatusFilter: [ConversionStatus]? = nil, fromTimestamp: UInt64? = nil, toTimestamp: UInt64? = nil, offset: UInt32? = nil, limit: UInt32? = nil, sortAscending: Bool? = nil) {
         self.typeFilter = typeFilter
         self.statusFilter = statusFilter
         self.assetFilter = assetFilter
         self.paymentDetailsFilter = paymentDetailsFilter
+        self.conversionStatusFilter = conversionStatusFilter
         self.fromTimestamp = fromTimestamp
         self.toTimestamp = toTimestamp
         self.offset = offset
@@ -38985,6 +39130,9 @@ extension StorageListPaymentsRequest: Equatable, Hashable {
         if lhs.paymentDetailsFilter != rhs.paymentDetailsFilter {
             return false
         }
+        if lhs.conversionStatusFilter != rhs.conversionStatusFilter {
+            return false
+        }
         if lhs.fromTimestamp != rhs.fromTimestamp {
             return false
         }
@@ -39008,6 +39156,7 @@ extension StorageListPaymentsRequest: Equatable, Hashable {
         hasher.combine(statusFilter)
         hasher.combine(assetFilter)
         hasher.combine(paymentDetailsFilter)
+        hasher.combine(conversionStatusFilter)
         hasher.combine(fromTimestamp)
         hasher.combine(toTimestamp)
         hasher.combine(offset)
@@ -39029,6 +39178,7 @@ public struct FfiConverterTypeStorageListPaymentsRequest: FfiConverterRustBuffer
                 statusFilter: FfiConverterOptionSequenceTypePaymentStatus.read(from: &buf), 
                 assetFilter: FfiConverterOptionTypeAssetFilter.read(from: &buf), 
                 paymentDetailsFilter: FfiConverterOptionSequenceTypeStoragePaymentDetailsFilter.read(from: &buf), 
+                conversionStatusFilter: FfiConverterOptionSequenceTypeConversionStatus.read(from: &buf), 
                 fromTimestamp: FfiConverterOptionUInt64.read(from: &buf), 
                 toTimestamp: FfiConverterOptionUInt64.read(from: &buf), 
                 offset: FfiConverterOptionUInt32.read(from: &buf), 
@@ -39042,6 +39192,7 @@ public struct FfiConverterTypeStorageListPaymentsRequest: FfiConverterRustBuffer
         FfiConverterOptionSequenceTypePaymentStatus.write(value.statusFilter, into: &buf)
         FfiConverterOptionTypeAssetFilter.write(value.assetFilter, into: &buf)
         FfiConverterOptionSequenceTypeStoragePaymentDetailsFilter.write(value.paymentDetailsFilter, into: &buf)
+        FfiConverterOptionSequenceTypeConversionStatus.write(value.conversionStatusFilter, into: &buf)
         FfiConverterOptionUInt64.write(value.fromTimestamp, into: &buf)
         FfiConverterOptionUInt64.write(value.toTimestamp, into: &buf)
         FfiConverterOptionUInt32.write(value.offset, into: &buf)
@@ -41673,6 +41824,11 @@ public struct WalletSetup {
      * does not surface it.
      */
     public var credentialId: Data?
+    /**
+     * `WebAuthn` user handle of that credential. Absent when the
+     * provider does not surface it.
+     */
+    public var userId: Data?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -41680,9 +41836,14 @@ public struct WalletSetup {
         /**
          * Credential that derived this wallet. Absent when the provider
          * does not surface it.
-         */credentialId: Data?) {
+         */credentialId: Data?, 
+        /**
+         * `WebAuthn` user handle of that credential. Absent when the
+         * provider does not surface it.
+         */userId: Data? = nil) {
         self.wallet = wallet
         self.credentialId = credentialId
+        self.userId = userId
     }
 }
 
@@ -41699,12 +41860,16 @@ extension WalletSetup: Equatable, Hashable {
         if lhs.credentialId != rhs.credentialId {
             return false
         }
+        if lhs.userId != rhs.userId {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(wallet)
         hasher.combine(credentialId)
+        hasher.combine(userId)
     }
 }
 
@@ -41718,13 +41883,15 @@ public struct FfiConverterTypeWalletSetup: FfiConverterRustBuffer {
         return
             try WalletSetup(
                 wallet: FfiConverterTypeWallet.read(from: &buf), 
-                credentialId: FfiConverterOptionData.read(from: &buf)
+                credentialId: FfiConverterOptionData.read(from: &buf), 
+                userId: FfiConverterOptionData.read(from: &buf)
         )
     }
 
     public static func write(_ value: WalletSetup, into buf: inout [UInt8]) {
         FfiConverterTypeWallet.write(value.wallet, into: &buf)
         FfiConverterOptionData.write(value.credentialId, into: &buf)
+        FfiConverterOptionData.write(value.userId, into: &buf)
     }
 }
 
@@ -42199,7 +42366,8 @@ extension Amount: Equatable, Hashable {}
 public enum AmountAdjustmentReason {
     
     /**
-     * The amount was increased to meet the minimum conversion limit.
+     * The amount was increased to meet the minimum conversion limit. When the
+     * balance is under that limit, the conversion fails instead.
      */
     case flooredToMinLimit
     /**
@@ -42651,6 +42819,93 @@ extension BitcoinNetwork: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * What a BOLT11 invoice carries as its description.
+ */
+
+public enum Bolt11InvoiceDescription {
+    
+    /**
+     * A text description, shown to the payer.
+     */
+    case memo(memo: String
+    )
+    /**
+     * The hex-encoded SHA-256 (32 bytes) of a description the payer gets
+     * elsewhere. For an LNURL-pay (LUD-06) invoice, the SHA-256 of the
+     * metadata sent to the payer.
+     */
+    case hash(hash: String
+    )
+}
+
+
+#if compiler(>=6)
+extension Bolt11InvoiceDescription: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeBolt11InvoiceDescription: FfiConverterRustBuffer {
+    typealias SwiftType = Bolt11InvoiceDescription
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Bolt11InvoiceDescription {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .memo(memo: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .hash(hash: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: Bolt11InvoiceDescription, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .memo(memo):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(memo, into: &buf)
+            
+        
+        case let .hash(hash):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(hash, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBolt11InvoiceDescription_lift(_ buf: RustBuffer) throws -> Bolt11InvoiceDescription {
+    return try FfiConverterTypeBolt11InvoiceDescription.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBolt11InvoiceDescription_lower(_ value: Bolt11InvoiceDescription) -> RustBuffer {
+    return FfiConverterTypeBolt11InvoiceDescription.lower(value)
+}
+
+
+extension Bolt11InvoiceDescription: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * The side of a [`BridgeRoutePair`] whose base units an amount is in.
  */
 
@@ -42737,10 +42992,11 @@ public enum BridgeStatus {
     
     /**
      * The bridge was created, and the provider hasn't registered a payment
-     * yet. A payment over Lightning can take several minutes to register. A
-     * bridge from Cash App becomes `Expired` once it can no longer be paid.
-     * Other unpaid bridges stay `Created` after their `expires_at`, and a
-     * late deposit on another chain may still be accepted at a new price.
+     * yet. It stays `Created` after its `expires_at`, because a late payment
+     * may still be accepted at a new price. An unpaid Lightning bridge
+     * usually reads `Expired` about six and a half hours after its invoice
+     * expires, but it can stay `Created`: stop polling by then, taking the
+     * invoice's expiry from the BOLT11 in `info.deposit_address`.
      */
     case created
     /**
@@ -42766,7 +43022,11 @@ public enum BridgeStatus {
      */
     case failed
     /**
-     * The bridge can no longer be paid, and nobody paid it.
+     * The bridge can no longer be paid, and nobody paid it. An unpaid
+     * Lightning bridge usually reads `Expired` about six and a half hours
+     * after its invoice expires, but it can stay `Created`: stop polling by
+     * then, taking the invoice's expiry from the BOLT11 in
+     * `info.deposit_address`. Other unpaid bridges can stay `Created`.
      */
     case expired
 }
@@ -42983,6 +43243,19 @@ public enum BuyBitcoinRequest {
          * Amount in satoshis the wallet receives. Must be non-zero.
          */amountSats: UInt64
     )
+    /**
+     * Mt Pelerin: Fiat purchase delivered over Lightning to the wallet's
+     * Lightning address, which must be registered. Only available on
+     * mainnet. The URL carries a signature by the wallet's identity key
+     * that proves the wallet owns the address, so Mt Pelerin learns the
+     * wallet's identity public key.
+     */
+    case mtPelerin(
+        /**
+         * The amount to prefill the purchase with, on one side of the
+         * trade. The user can change it in Mt Pelerin's widget.
+         */amount: MtPelerinAmount
+    )
 }
 
 
@@ -43006,6 +43279,9 @@ public struct FfiConverterTypeBuyBitcoinRequest: FfiConverterRustBuffer {
         case 2: return .cashApp(amountSats: try FfiConverterUInt64.read(from: &buf)
         )
         
+        case 3: return .mtPelerin(amount: try FfiConverterTypeMtPelerinAmount.read(from: &buf)
+        )
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -43023,6 +43299,11 @@ public struct FfiConverterTypeBuyBitcoinRequest: FfiConverterRustBuffer {
         case let .cashApp(amountSats):
             writeInt(&buf, Int32(2))
             FfiConverterUInt64.write(amountSats, into: &buf)
+            
+        
+        case let .mtPelerin(amount):
+            writeInt(&buf, Int32(3))
+            FfiConverterTypeMtPelerinAmount.write(amount, into: &buf)
             
         }
     }
@@ -43567,11 +43848,12 @@ public enum ConversionFilter {
      */
     case orchestraPending
     /**
-     * Boltz reverse swaps that have not yet reached a terminal state. Lives on
-     * the Lightning leg (the hold-invoice pay), so it is selected via the
-     * [`StoragePaymentDetailsFilter::Lightning`] filter.
+     * AMM conversion legs that have not settled: `Pending` or
+     * `RefundNeeded`. Unlike the other filters it also lists nested
+     * payments, since a conversion's legs usually sit under the payment
+     * they serve.
      */
-    case boltzPending
+    case ammUnsettled
 }
 
 
@@ -43593,7 +43875,7 @@ public struct FfiConverterTypeConversionFilter: FfiConverterRustBuffer {
         
         case 2: return .orchestraPending
         
-        case 3: return .boltzPending
+        case 3: return .ammUnsettled
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -43611,7 +43893,7 @@ public struct FfiConverterTypeConversionFilter: FfiConverterRustBuffer {
             writeInt(&buf, Int32(2))
         
         
-        case .boltzPending:
+        case .ammUnsettled:
             writeInt(&buf, Int32(3))
         
         }
@@ -43648,7 +43930,8 @@ extension ConversionFilter: Equatable, Hashable {}
  * involves a swap or cross-chain bridge in addition to the on-Spark transfer.
  *
  * The variant identifies which provider handled the conversion:
- * - [`ConversionInfo::Amm`] for Spark token swaps via Flashnet AMM pools.
+ * - [`ConversionInfo::Amm`] for Spark token swaps on Flashnet's AMM, placed
+ * directly or through Flashnet Orchestra.
  * - [`ConversionInfo::Orchestra`] for cross-chain transfers via Flashnet
  * Orchestra, in either direction (Spark → external chain, or external
  * chain → Spark).
@@ -43658,11 +43941,13 @@ extension ConversionFilter: Equatable, Hashable {}
 public enum ConversionInfo {
     
     /**
-     * AMM (Flashnet pool-based) conversion — Spark ↔ Spark token swaps.
+     * AMM conversion between BTC and a token on Spark, placed directly with
+     * Flashnet's pools or through Flashnet Orchestra.
      */
     case amm(
         /**
-         * The pool id associated with the conversion
+         * The Flashnet pool that ran the conversion, or `orchestra:<quote id>`
+         * for a conversion placed through Orchestra.
          */poolId: String, 
         /**
          * The conversion id shared by both sides of the conversion
@@ -43683,6 +43968,8 @@ public enum ConversionInfo {
         /**
          * How the swap departed from the signed terms, if it did. Set on a
          * conversion that completed without delivering what was signed for.
+         * Only conversions through the Flashnet AMM set it: Orchestra fails
+         * and refunds an order rather than deliver short.
          */degradation: SwapDegradation?
     )
     /**
@@ -43722,7 +44009,9 @@ public enum ConversionInfo {
         /**
          * Amount paid in, in `asset` base units. On a send it is the Spark
          * amount expressed in `asset` via the rate the SDK used at prepare
-         * time. On a receive it is the deposit the sender made on `chain`.
+         * time, or `estimated_out` when `asset` isn't a USD stablecoin, which
+         * the SDK has no rate for. On a receive it is the deposit the sender
+         * made on `chain`.
          */assetAmountIn: U128?, 
         /**
          * Estimated amount delivered to the receiving end, frozen at prepare
@@ -43747,6 +44036,9 @@ public enum ConversionInfo {
         /**
          * Best-available total fee, in `asset` base units.
          * Prepare-time estimate while pending, realized fee when Completed.
+         * On a send of an `asset` that isn't a USD stablecoin, it is zero while
+         * pending and, once Completed, only the amount delivered short of
+         * `estimated_out`. The provider's fee is in `service_fee_amount`.
          */feeAmount: U128?, 
         /**
          * Orchestra service fee, including the partner fee when one is set.
@@ -43768,9 +44060,6 @@ public enum ConversionInfo {
     )
     /**
      * Boltz reverse swap: cross-chain conversion via Lightning hold invoice.
-     *
-     * The swap's secrets and lifecycle state live on the synced Boltz swap row
-     * keyed by `swap_id`, which also drives cross-instance recovery.
      */
     case boltz(
         /**
@@ -43964,7 +44253,8 @@ extension ConversionInfo: Equatable, Hashable {}
 public enum ConversionProvider {
     
     /**
-     * AMM (Flashnet pool) conversion between token and BTC on Spark
+     * AMM conversion between a token and BTC on Spark, on Flashnet's pools
+     * directly or through Flashnet Orchestra
      */
     case amm
     /**
@@ -44811,6 +45101,93 @@ public func FfiConverterTypeCrossChainAddressFamily_lower(_ value: CrossChainAdd
 
 
 extension CrossChainAddressFamily: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * An amount requested by a cross-chain URI, in the unit the URI gives it.
+ */
+
+public enum CrossChainAmount {
+    
+    /**
+     * In the asset's base units, as EIP-681 gives it.
+     */
+    case baseUnits(amount: U128
+    )
+    /**
+     * A decimal number of the asset itself (USDC, SOL), as the URI writes it:
+     * `"5.50"`. Solana Pay and Tron URIs give it, as does an EVM URI's
+     * `amount=`.
+     */
+    case decimal(amount: String
+    )
+}
+
+
+#if compiler(>=6)
+extension CrossChainAmount: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCrossChainAmount: FfiConverterRustBuffer {
+    typealias SwiftType = CrossChainAmount
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CrossChainAmount {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .baseUnits(amount: try FfiConverterTypeu128.read(from: &buf)
+        )
+        
+        case 2: return .decimal(amount: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CrossChainAmount, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .baseUnits(amount):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeu128.write(amount, into: &buf)
+            
+        
+        case let .decimal(amount):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(amount, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainAmount_lift(_ buf: RustBuffer) throws -> CrossChainAmount {
+    return try FfiConverterTypeCrossChainAmount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainAmount_lower(_ value: CrossChainAmount) -> RustBuffer {
+    return FfiConverterTypeCrossChainAmount.lower(value)
+}
+
+
+extension CrossChainAmount: Equatable, Hashable {}
 
 
 
@@ -47088,6 +47465,102 @@ extension MoonpayDelivery: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * One side of a Mt Pelerin purchase, to prefill. Mt Pelerin works out the
+ * other side from its exchange rate and fees.
+ */
+
+public enum MtPelerinAmount {
+    
+    /**
+     * The sats Mt Pelerin sends to the wallet's Lightning address. Must be
+     * non-zero.
+     */
+    case destination(amountSats: UInt64
+    )
+    /**
+     * The fiat the user pays.
+     */
+    case source(
+        /**
+         * Amount in whole units of `currency`, so `100` with `EUR` is
+         * 100 EUR. Must be non-zero.
+         */amount: UInt64, 
+        /**
+         * Code of a currency Mt Pelerin sells bitcoin for, such as `EUR`, in
+         * any letter case. For any other code, `buy_bitcoin` returns an error.
+         */currency: String
+    )
+}
+
+
+#if compiler(>=6)
+extension MtPelerinAmount: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMtPelerinAmount: FfiConverterRustBuffer {
+    typealias SwiftType = MtPelerinAmount
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MtPelerinAmount {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .destination(amountSats: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        case 2: return .source(amount: try FfiConverterUInt64.read(from: &buf), currency: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MtPelerinAmount, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .destination(amountSats):
+            writeInt(&buf, Int32(1))
+            FfiConverterUInt64.write(amountSats, into: &buf)
+            
+        
+        case let .source(amount,currency):
+            writeInt(&buf, Int32(2))
+            FfiConverterUInt64.write(amount, into: &buf)
+            FfiConverterString.write(currency, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMtPelerinAmount_lift(_ buf: RustBuffer) throws -> MtPelerinAmount {
+    return try FfiConverterTypeMtPelerinAmount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMtPelerinAmount_lower(_ value: MtPelerinAmount) -> RustBuffer {
+    return FfiConverterTypeMtPelerinAmount.lower(value)
+}
+
+
+extension MtPelerinAmount: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * Controls whether `MySQL` migrations create database-enforced foreign keys.
  */
 
@@ -48386,7 +48859,10 @@ public enum PaymentRequest {
     )
     /**
      * Cross-chain send with a selected route from `get_cross_chain_routes()`.
-     * Amount comes from `PrepareSendPaymentRequest.amount`, not here.
+     * Amount comes from `PrepareSendPaymentRequest.amount`, or when that is
+     * unset, from the route's `requested_amount`, which the SDK converts to
+     * the asset paid with. The route must come from a listing for this
+     * recipient, since its `requested_amount` is theirs.
      */
     case crossChain(address: String, route: CrossChainRoutePair, 
         /**
@@ -49190,7 +49666,7 @@ public enum ReceivePaymentMethod {
          * exists yet).
          */newAddress: Bool?
     )
-    case bolt11Invoice(description: String, amountSats: UInt64?, 
+    case bolt11Invoice(description: Bolt11InvoiceDescription, amountSats: UInt64?, 
         /**
          * The expiry of the invoice as a duration in seconds
          */expirySecs: UInt32?, 
@@ -49282,7 +49758,7 @@ public struct FfiConverterTypeReceivePaymentMethod: FfiConverterRustBuffer {
         case 3: return .bitcoinAddress(newAddress: try FfiConverterOptionBool.read(from: &buf)
         )
         
-        case 4: return .bolt11Invoice(description: try FfiConverterString.read(from: &buf), amountSats: try FfiConverterOptionUInt64.read(from: &buf), expirySecs: try FfiConverterOptionUInt32.read(from: &buf), paymentHash: try FfiConverterOptionString.read(from: &buf), receiverIdentityPublicKey: try FfiConverterOptionString.read(from: &buf), preimage: try FfiConverterOptionString.read(from: &buf)
+        case 4: return .bolt11Invoice(description: try FfiConverterTypeBolt11InvoiceDescription.read(from: &buf), amountSats: try FfiConverterOptionUInt64.read(from: &buf), expirySecs: try FfiConverterOptionUInt32.read(from: &buf), paymentHash: try FfiConverterOptionString.read(from: &buf), receiverIdentityPublicKey: try FfiConverterOptionString.read(from: &buf), preimage: try FfiConverterOptionString.read(from: &buf)
         )
         
         case 5: return .crossChain(route: try FfiConverterTypeCrossChainRoutePair.read(from: &buf), amount: try FfiConverterTypeu128.read(from: &buf), destination: try FfiConverterOptionTypeSparkAsset.read(from: &buf), feeMode: try FfiConverterOptionTypeCrossChainFeeMode.read(from: &buf), maxSlippageBps: try FfiConverterOptionUInt32.read(from: &buf), targetOverpayBps: try FfiConverterOptionUInt32.read(from: &buf), refundAddress: try FfiConverterOptionString.read(from: &buf)
@@ -49316,7 +49792,7 @@ public struct FfiConverterTypeReceivePaymentMethod: FfiConverterRustBuffer {
         
         case let .bolt11Invoice(description,amountSats,expirySecs,paymentHash,receiverIdentityPublicKey,preimage):
             writeInt(&buf, Int32(4))
-            FfiConverterString.write(description, into: &buf)
+            FfiConverterTypeBolt11InvoiceDescription.write(description, into: &buf)
             FfiConverterOptionUInt64.write(amountSats, into: &buf)
             FfiConverterOptionUInt32.write(expirySecs, into: &buf)
             FfiConverterOptionString.write(paymentHash, into: &buf)
@@ -49832,6 +50308,27 @@ public enum SdkError: Swift.Error {
     case InvalidInput(String
     )
     /**
+     * A token conversion's amount is outside what the conversion provider
+     * accepts, or the balance it converts from is below the minimum.
+     *
+     * The message starts with "Conversion amount is below the minimum" or
+     * "Conversion amount is above the maximum", for bindings that only see
+     * the text.
+     */
+    case ConversionAmountOutOfRange(reason: String, 
+        /**
+         * `true` for an amount below the minimum, `false` for one above the
+         * maximum.
+         */tooSmall: Bool, 
+        /**
+         * The bound, in the base units of the asset converted from, when the
+         * SDK knows it.
+         */boundAmount: U128?, 
+        /**
+         * Guide section explaining conversion limits.
+         */docsUrl: String
+    )
+    /**
      * A cross-chain provider rejected the amount as outside what it accepts
      * for the route.
      *
@@ -49992,74 +50489,80 @@ public struct FfiConverterTypeSdkError: FfiConverterRustBuffer {
         case 4: return .InvalidInput(
             try FfiConverterString.read(from: &buf)
             )
-        case 5: return .CrossChainAmountOutOfRange(
+        case 5: return .ConversionAmountOutOfRange(
+            reason: try FfiConverterString.read(from: &buf), 
+            tooSmall: try FfiConverterBool.read(from: &buf), 
+            boundAmount: try FfiConverterOptionTypeu128.read(from: &buf), 
+            docsUrl: try FfiConverterString.read(from: &buf)
+            )
+        case 6: return .CrossChainAmountOutOfRange(
             reason: try FfiConverterString.read(from: &buf), 
             tooSmall: try FfiConverterBool.read(from: &buf), 
             boundAmount: try FfiConverterOptionTypeu128.read(from: &buf), 
             boundUsdCents: try FfiConverterOptionUInt64.read(from: &buf), 
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 6: return .CrossChainRouteUnavailable(
+        case 7: return .CrossChainRouteUnavailable(
             reason: try FfiConverterString.read(from: &buf), 
             temporary: try FfiConverterBool.read(from: &buf), 
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 7: return .CrossChainDisabled(
+        case 8: return .CrossChainDisabled(
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 8: return .NetworkError(
+        case 9: return .NetworkError(
             try FfiConverterString.read(from: &buf)
             )
-        case 9: return .StorageError(
+        case 10: return .StorageError(
             try FfiConverterString.read(from: &buf)
             )
-        case 10: return .ChainServiceError(
+        case 11: return .ChainServiceError(
             try FfiConverterString.read(from: &buf)
             )
-        case 11: return .MaxDepositClaimFeeExceeded(
+        case 12: return .MaxDepositClaimFeeExceeded(
             tx: try FfiConverterString.read(from: &buf), 
             vout: try FfiConverterUInt32.read(from: &buf), 
             maxFeeSats: try FfiConverterOptionUInt64.read(from: &buf), 
             requiredFeeSats: try FfiConverterUInt64.read(from: &buf), 
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 12: return .MissingUtxo(
+        case 13: return .MissingUtxo(
             tx: try FfiConverterString.read(from: &buf), 
             vout: try FfiConverterUInt32.read(from: &buf)
             )
-        case 13: return .DepositTooSmall(
+        case 14: return .DepositTooSmall(
             tx: try FfiConverterString.read(from: &buf), 
             vout: try FfiConverterUInt32.read(from: &buf), 
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 14: return .DepositClaimInProgress(
+        case 15: return .DepositClaimInProgress(
             tx: try FfiConverterString.read(from: &buf), 
             vout: try FfiConverterUInt32.read(from: &buf), 
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 15: return .RefundReplacementFeeTooLow(
+        case 16: return .RefundReplacementFeeTooLow(
             pendingFeeSats: try FfiConverterUInt64.read(from: &buf), 
             requiredFeeSats: try FfiConverterUInt64.read(from: &buf), 
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 16: return .LnurlError(
+        case 17: return .LnurlError(
             try FfiConverterString.read(from: &buf)
             )
-        case 17: return .Signer(
+        case 18: return .Signer(
             try FfiConverterString.read(from: &buf)
             )
-        case 18: return .OptimizationAlreadyRunning
-        case 19: return .OptimizationCancelled
-        case 20: return .InsufficientCpfpFunds(
+        case 19: return .OptimizationAlreadyRunning
+        case 20: return .OptimizationCancelled
+        case 21: return .InsufficientCpfpFunds(
             requiredSats: try FfiConverterUInt64.read(from: &buf), 
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 21: return .TokenAllowance(
+        case 22: return .TokenAllowance(
             reason: try FfiConverterTypeTokenAllowanceErrorReason.read(from: &buf), 
             details: try FfiConverterString.read(from: &buf), 
             docsUrl: try FfiConverterString.read(from: &buf)
             )
-        case 22: return .Generic(
+        case 23: return .Generic(
             try FfiConverterString.read(from: &buf)
             )
 
@@ -50094,8 +50597,16 @@ public struct FfiConverterTypeSdkError: FfiConverterRustBuffer {
             FfiConverterString.write(v1, into: &buf)
             
         
-        case let .CrossChainAmountOutOfRange(reason,tooSmall,boundAmount,boundUsdCents,docsUrl):
+        case let .ConversionAmountOutOfRange(reason,tooSmall,boundAmount,docsUrl):
             writeInt(&buf, Int32(5))
+            FfiConverterString.write(reason, into: &buf)
+            FfiConverterBool.write(tooSmall, into: &buf)
+            FfiConverterOptionTypeu128.write(boundAmount, into: &buf)
+            FfiConverterString.write(docsUrl, into: &buf)
+            
+        
+        case let .CrossChainAmountOutOfRange(reason,tooSmall,boundAmount,boundUsdCents,docsUrl):
+            writeInt(&buf, Int32(6))
             FfiConverterString.write(reason, into: &buf)
             FfiConverterBool.write(tooSmall, into: &buf)
             FfiConverterOptionTypeu128.write(boundAmount, into: &buf)
@@ -50104,34 +50615,34 @@ public struct FfiConverterTypeSdkError: FfiConverterRustBuffer {
             
         
         case let .CrossChainRouteUnavailable(reason,temporary,docsUrl):
-            writeInt(&buf, Int32(6))
+            writeInt(&buf, Int32(7))
             FfiConverterString.write(reason, into: &buf)
             FfiConverterBool.write(temporary, into: &buf)
             FfiConverterString.write(docsUrl, into: &buf)
             
         
         case let .CrossChainDisabled(docsUrl):
-            writeInt(&buf, Int32(7))
+            writeInt(&buf, Int32(8))
             FfiConverterString.write(docsUrl, into: &buf)
             
         
         case let .NetworkError(v1):
-            writeInt(&buf, Int32(8))
-            FfiConverterString.write(v1, into: &buf)
-            
-        
-        case let .StorageError(v1):
             writeInt(&buf, Int32(9))
             FfiConverterString.write(v1, into: &buf)
             
         
-        case let .ChainServiceError(v1):
+        case let .StorageError(v1):
             writeInt(&buf, Int32(10))
             FfiConverterString.write(v1, into: &buf)
             
         
-        case let .MaxDepositClaimFeeExceeded(tx,vout,maxFeeSats,requiredFeeSats,docsUrl):
+        case let .ChainServiceError(v1):
             writeInt(&buf, Int32(11))
+            FfiConverterString.write(v1, into: &buf)
+            
+        
+        case let .MaxDepositClaimFeeExceeded(tx,vout,maxFeeSats,requiredFeeSats,docsUrl):
+            writeInt(&buf, Int32(12))
             FfiConverterString.write(tx, into: &buf)
             FfiConverterUInt32.write(vout, into: &buf)
             FfiConverterOptionUInt64.write(maxFeeSats, into: &buf)
@@ -50140,65 +50651,65 @@ public struct FfiConverterTypeSdkError: FfiConverterRustBuffer {
             
         
         case let .MissingUtxo(tx,vout):
-            writeInt(&buf, Int32(12))
+            writeInt(&buf, Int32(13))
             FfiConverterString.write(tx, into: &buf)
             FfiConverterUInt32.write(vout, into: &buf)
             
         
         case let .DepositTooSmall(tx,vout,docsUrl):
-            writeInt(&buf, Int32(13))
-            FfiConverterString.write(tx, into: &buf)
-            FfiConverterUInt32.write(vout, into: &buf)
-            FfiConverterString.write(docsUrl, into: &buf)
-            
-        
-        case let .DepositClaimInProgress(tx,vout,docsUrl):
             writeInt(&buf, Int32(14))
             FfiConverterString.write(tx, into: &buf)
             FfiConverterUInt32.write(vout, into: &buf)
             FfiConverterString.write(docsUrl, into: &buf)
             
         
-        case let .RefundReplacementFeeTooLow(pendingFeeSats,requiredFeeSats,docsUrl):
+        case let .DepositClaimInProgress(tx,vout,docsUrl):
             writeInt(&buf, Int32(15))
+            FfiConverterString.write(tx, into: &buf)
+            FfiConverterUInt32.write(vout, into: &buf)
+            FfiConverterString.write(docsUrl, into: &buf)
+            
+        
+        case let .RefundReplacementFeeTooLow(pendingFeeSats,requiredFeeSats,docsUrl):
+            writeInt(&buf, Int32(16))
             FfiConverterUInt64.write(pendingFeeSats, into: &buf)
             FfiConverterUInt64.write(requiredFeeSats, into: &buf)
             FfiConverterString.write(docsUrl, into: &buf)
             
         
         case let .LnurlError(v1):
-            writeInt(&buf, Int32(16))
-            FfiConverterString.write(v1, into: &buf)
-            
-        
-        case let .Signer(v1):
             writeInt(&buf, Int32(17))
             FfiConverterString.write(v1, into: &buf)
             
         
-        case .OptimizationAlreadyRunning:
+        case let .Signer(v1):
             writeInt(&buf, Int32(18))
+            FfiConverterString.write(v1, into: &buf)
+            
         
-        
-        case .OptimizationCancelled:
+        case .OptimizationAlreadyRunning:
             writeInt(&buf, Int32(19))
         
         
-        case let .InsufficientCpfpFunds(requiredSats,docsUrl):
+        case .OptimizationCancelled:
             writeInt(&buf, Int32(20))
+        
+        
+        case let .InsufficientCpfpFunds(requiredSats,docsUrl):
+            writeInt(&buf, Int32(21))
             FfiConverterUInt64.write(requiredSats, into: &buf)
             FfiConverterString.write(docsUrl, into: &buf)
             
         
         case let .TokenAllowance(reason,details,docsUrl):
-            writeInt(&buf, Int32(21))
+            writeInt(&buf, Int32(22))
             FfiConverterTypeTokenAllowanceErrorReason.write(reason, into: &buf)
             FfiConverterString.write(details, into: &buf)
             FfiConverterString.write(docsUrl, into: &buf)
             
         
         case let .Generic(v1):
-            writeInt(&buf, Int32(22))
+            writeInt(&buf, Int32(23))
             FfiConverterString.write(v1, into: &buf)
             
         }
@@ -50612,15 +51123,16 @@ public enum SendPaymentMethod {
          * Raw destination address (e.g. `0xabc...`).
          */recipientAddress: String, 
         /**
-         * Amount routed to the provider, in the route's source-asset units
-         * (Boltz invoice sats; Orchestra deposit sats/token). On the
-         * token-conversion path (both `FeesIncluded` and `FeesExcluded`)
-         * the dispatcher overrides this with the wallet-side token debit
-         * when the source token and destination asset form a USD-stable pair.
+         * Amount routed to the provider. It is in token base units when the
+         * request named a token (the wallet-side token debit, also when a
+         * conversion to sats funds the send) or when the response's
+         * `token_identifier` is set, and in sats otherwise.
          */amountIn: U128, 
         /**
          * `amount_in` expressed in the cross-chain (destination) asset's
-         * base units, via the same rate the SDK used at prepare time.
+         * base units, via the same rate the SDK used at prepare time. When
+         * that asset isn't a USD stablecoin the SDK has no rate for it, and
+         * this equals `estimated_out`.
          */assetAmountIn: U128, 
         /**
          * Estimated recipient amount in cross-chain asset base units.
@@ -50630,7 +51142,8 @@ public enum SendPaymentMethod {
          * Covers provider spread + bridge/gas + DEX slippage. On the
          * token-conversion path it also rolls in the LN routing budget; on
          * the direct path that budget lives separately in
-         * `source_transfer_fee_sats`.
+         * `source_transfer_fee_sats`. Zero when the cross-chain asset isn't
+         * a USD stablecoin.
          */feeAmount: U128, 
         /**
          * Provider service fee, including the partner fee when one is set, in
@@ -55059,6 +55572,30 @@ fileprivate struct FfiConverterOptionTypeCpfpFundingStrategy: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCrossChainAmount: FfiConverterRustBuffer {
+    typealias SwiftType = CrossChainAmount?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCrossChainAmount.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCrossChainAmount.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeCrossChainFeeMode: FfiConverterRustBuffer {
     typealias SwiftType = CrossChainFeeMode?
 
@@ -55555,6 +56092,30 @@ fileprivate struct FfiConverterOptionSequenceTypeExternalInputParser: FfiConvert
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterSequenceTypeExternalInputParser.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionSequenceTypeConversionStatus: FfiConverterRustBuffer {
+    typealias SwiftType = [ConversionStatus]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceTypeConversionStatus.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceTypeConversionStatus.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -57156,6 +57717,31 @@ fileprivate struct FfiConverterSequenceTypeWebhook: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeConversionStatus: FfiConverterRustBuffer {
+    typealias SwiftType = [ConversionStatus]
+
+    public static func write(_ value: [ConversionStatus], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeConversionStatus.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ConversionStatus] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ConversionStatus]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeConversionStatus.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeCpfpInput: FfiConverterRustBuffer {
     typealias SwiftType = [CpfpInput]
 
@@ -57969,6 +58555,9 @@ public func defaultStorage(storageDir: String) -> StorageBackend  {
  *
  * This function queries the Spark status API and returns the worst status
  * across the Spark Operators and SSP services.
+ *
+ * Returns an error when the status service cannot be reached or answers with
+ * an error. This means the status is unknown, not that Spark is down.
  */
 public func getSparkStatus(request: GetSparkStatusRequest)async throws  -> SparkStatus  {
     return
@@ -57984,6 +58573,11 @@ public func getSparkStatus(request: GetSparkStatusRequest)async throws  -> Spark
             errorHandler: FfiConverterTypeSdkError_lift
         )
 }
+/**
+ * Sets up the SDK's logging: a log file in `log_dir`, an `app_logger` that
+ * receives each entry, and `log_filter` in `RUST_LOG` syntax. Calling it again
+ * replaces all three.
+ */
 public func initLogging(logDir: String?, appLogger: Logger?, logFilter: String?)throws   {try rustCallWithError(FfiConverterTypeSdkError_lift) {
     uniffi_breez_sdk_spark_fn_func_init_logging(
         FfiConverterOptionString.lower(logDir),
@@ -58160,10 +58754,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_func_default_storage() != 56226) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_func_get_spark_status() != 51200) {
+    if (uniffi_breez_sdk_spark_checksum_func_get_spark_status() != 60876) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_func_init_logging() != 8518) {
+    if (uniffi_breez_sdk_spark_checksum_func_init_logging() != 46046) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_func_mysql_storage() != 2826) {
@@ -58238,10 +58832,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_method_breezsdk_build_unsigned_transfer_package() != 60228) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_breezsdk_buy_bitcoin() != 6211) {
+    if (uniffi_breez_sdk_spark_checksum_method_breezsdk_buy_bitcoin() != 27794) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_breezsdk_check_lightning_address_available() != 3632) {
+    if (uniffi_breez_sdk_spark_checksum_method_breezsdk_check_lightning_address_available() != 51173) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_breezsdk_check_message() != 4385) {
@@ -58268,7 +58862,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_method_breezsdk_delete_lightning_address() != 55630) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_breezsdk_disconnect() != 20026) {
+    if (uniffi_breez_sdk_spark_checksum_method_breezsdk_disconnect() != 50578) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_breezsdk_export_unilateral_exit_state() != 63178) {
@@ -58391,7 +58985,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_method_breezsdk_refund_deposit() != 33646) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_breezsdk_refund_pending_conversions() != 11342) {
+    if (uniffi_breez_sdk_spark_checksum_method_breezsdk_refund_pending_conversions() != 60293) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_breezsdk_register_lightning_address() != 530) {
@@ -58484,10 +59078,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_method_externalsparksigner_get_public_key_for_leaf() != 59013) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_externalsparksigner_is_remote() != 25651) {
+    if (uniffi_breez_sdk_spark_checksum_method_externalsparksigner_is_remote() != 57871) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_externalsparksigner_supports_adaptor_v2() != 56510) {
+    if (uniffi_breez_sdk_spark_checksum_method_externalsparksigner_supports_adaptor_v2() != 54437) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_externalsparksigner_get_static_deposit_public_key() != 27896) {
@@ -58571,7 +59165,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_method_paymentobserver_after_send() != 31673) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_prfprovider_derive_seeds() != 18550) {
+    if (uniffi_breez_sdk_spark_checksum_method_prfprovider_derive_seeds() != 8179) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_prfprovider_is_supported() != 46331) {
@@ -58610,13 +59204,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_method_sdkbuilder_with_lnurl_client() != 51060) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_sdkbuilder_with_mysql_backend() != 20878) {
+    if (uniffi_breez_sdk_spark_checksum_method_sdkbuilder_with_mysql_backend() != 6447) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_sdkbuilder_with_payment_observer() != 21617) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_sdkbuilder_with_postgres_backend() != 61824) {
+    if (uniffi_breez_sdk_spark_checksum_method_sdkbuilder_with_postgres_backend() != 45561) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_sdkbuilder_with_rest_chain_service() != 10546) {
@@ -58649,7 +59243,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_method_storage_set_cached_item() != 7970) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_storage_list_payments() != 51078) {
+    if (uniffi_breez_sdk_spark_checksum_method_storage_list_payments() != 20293) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_storage_apply_payment_update() != 8631) {
@@ -58760,7 +59354,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_breez_sdk_spark_checksum_method_tokenissuer_get_issuer_token_metadata() != 57707) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_breez_sdk_spark_checksum_method_tokenissuer_mint_issuer_token() != 36459) {
+    if (uniffi_breez_sdk_spark_checksum_method_tokenissuer_mint_issuer_token() != 39019) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_breez_sdk_spark_checksum_method_tokenissuer_unfreeze_issuer_token() != 65025) {

@@ -16,7 +16,7 @@ let package = Package(
         .package(url: "https://github.com/mkrd/Swift-BigInt.git", from: "2.4.0")
     ],
     targets: [
-        .binaryTarget(name: "breez_sdk_sparkFFI", url: "https://github.com/breez/breez-sdk-spark-swift/releases/download/0.29.0/breez_sdk_sparkFFI.xcframework.zip", checksum: "1c148397536f94ae80cf6ef327f6631333745761d0aab12abd5a63b6c6780e89"),
+        .binaryTarget(name: "breez_sdk_sparkFFI", url: "https://github.com/breez/breez-sdk-spark-swift/releases/download/0.31.0/breez_sdk_sparkFFI.xcframework.zip", checksum: "02132e71226450111d5b530d636d1ae47c7103c0e36fa54dd1d6928669aae6b2"),
         // ObjC helper for passkey PRF types hidden by NS_REFINED_FOR_SWIFT.
         // This target's copy is canonical: `cargo xtask sync-passkey-core`
         // mirrors it verbatim into the Flutter and React Native ios trees.
